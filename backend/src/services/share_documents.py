@@ -32,6 +32,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from src.core.config import settings
+from src.core.currency import format_balance_dr_cr
 from src.models.buyer import Buyer as Ledger
 from src.models.company import CompanyProfile
 from src.models.company_account import CompanyAccount
@@ -41,8 +42,10 @@ from src.models.payment import Payment, PaymentInvoiceAllocation
 from src.models.product import Product
 from src.models.quotation import DOCUMENT_PROFORMA, STATUS_CANCELLED, STATUS_CONVERTED, STATUS_DECLINED, Quotation
 from src.models.share_link import ShareLink
+from src.services.composition import is_composition
+from src.services.document_template_store import document_pdf, render_custom
 from src.services.gst_tax_service import india_today
-from src.services.invoice_payments import build_invoice_payment_summaries
+from src.services.invoice_payments import InvoicePaymentSummary, build_invoice_payment_summaries, payment_allocated_total
 from src.services.pdf_paper import Paper, ReportPaper, is_thermal, render_pdf, resolve_paper
 from src.services.pdf_templates.invoice_design import design_for
 from src.services.pdf_templates import _build_credit_note_html, _build_multi_copy_invoice_html, _build_quotation_html, _build_statement_html, _copy_label, _fmt_currency
@@ -54,6 +57,7 @@ from src.services.pdf_templates.thermal_template import (
     thermal_receipt_doc,
 )
 from src.services.pdf_templates.quotation_template import NOT_A_TAX_INVOICE_NOTE
+from src.services.credit_note import credit_note_line_serials
 from src.services.serial_service import SerialManager
 from src.services.upi import (
     UpiPaymentRequest,
@@ -389,6 +393,8 @@ def invoice_upi_payment(
     db: Session,
     invoice: Invoice,
     accounts: list[CompanyAccount],
+    *,
+    payment_summary: InvoicePaymentSummary | None = None,
 ) -> UpiPaymentRequest | None:
     """What is still owed on this invoice, as a UPI payment — or ``None``.
 
@@ -400,7 +406,11 @@ def invoice_upi_payment(
     if invoice.voucher_type != "sales" or invoice.status != "active":
         return None
 
-    summary = build_invoice_payment_summaries(db, [invoice]).get(invoice.id)
+    summary = (
+        payment_summary
+        if payment_summary is not None
+        else build_invoice_payment_summaries(db, [invoice]).get(invoice.id)
+    )
     if summary is None:
         return None
 
@@ -475,6 +485,7 @@ def build_invoice_html(
     *,
     share_url: str | None = None,
     paper: Paper = "a4",
+    use_template: bool = True,
 ) -> str | list[str]:
     """The invoice document, identical for the owner and the customer.
 
@@ -504,6 +515,23 @@ def build_invoice_html(
     show_sku = company.show_sku_on_pdf if company else True
 
     settlement = purchase_settlement(db, invoice)
+
+    if use_template and invoice.voucher_type == "sales":
+        # A company template, when one is the default for this document and paper.
+        custom = render_custom(
+            db,
+            company,
+            "bill_of_supply" if invoice.bill_of_supply else "tax_invoice",
+            paper,
+            invoice,
+            copy_labels=[_copy_label(n) for n in range(1, copies + 1)],
+            no_tax=bool(invoice.bill_of_supply),
+            products={p.id: p for p in products},
+            bank_account=accounts[0] if accounts else None,
+            amount_paid=payment_allocated_total(db, invoice.id),
+        )
+        if custom is not None:
+            return custom
 
     if is_thermal(paper):
         purchase = invoice.voucher_type == "purchase"
@@ -552,10 +580,13 @@ def render_invoice_pdf(
     share_url: str | None = None,
     paper: Paper = "a4",
 ) -> BytesIO:
-    return _to_pdf(
-        build_invoice_html(db, company_id, invoice_id, copies=copies, share_url=share_url, paper=paper),
+    return BytesIO(document_pdf(
+        lambda use_template: build_invoice_html(
+            db, company_id, invoice_id, copies=copies, share_url=share_url, paper=paper, use_template=use_template
+        ),
         paper,
-    )
+        render_pdf,
+    ))
 
 
 def build_statement_html(
@@ -645,7 +676,9 @@ def render_receipt_pdf(db: Session, company_id: int, payment_id: int, *, paper: 
     return _to_pdf(build_receipt_html(db, company_id, payment_id, paper=paper), paper)
 
 
-def build_credit_note_html(db: Session, company_id: int, credit_note_id: int, *, paper: Paper = "a4") -> str | list[str]:
+def build_credit_note_html(
+    db: Session, company_id: int, credit_note_id: int, *, paper: Paper = "a4", use_template: bool = True
+) -> str | list[str]:
     credit_note = get_credit_note(db, company_id, credit_note_id)
     if credit_note is None:
         raise HTTPException(status_code=404, detail="Credit note not found")
@@ -660,9 +693,25 @@ def build_credit_note_html(db: Session, company_id: int, credit_note_id: int, *,
     products = db.query(Product).filter(Product.id.in_(product_ids)).all() if product_ids else []
 
     company = _company(db, company_id)
+    serials = credit_note_line_serials(db, credit_note)
+    custom = None if not use_template else render_custom(
+        db,
+        company,
+        "credit_note",
+        paper,
+        credit_note,
+        # Against a bill of supply (or by a composition dealer) the note carries no tax.
+        no_tax=any(bool(inv.bill_of_supply) for inv in invoices) or is_composition(company),
+        products={p.id: p for p in products},
+        ledger=credit_note.ledger,
+        against=[inv.invoice_number or f"INV-{inv.id}" for inv in invoices],
+        place_of_supply=invoices[0].place_of_supply if invoices else None,
+    )
+    if custom is not None:
+        return custom
     if is_thermal(paper):
         return build_thermal_copies(
-            [thermal_credit_note_doc(credit_note, invoices, products, company, credit_note.ledger)], paper
+            [thermal_credit_note_doc(credit_note, invoices, products, company, credit_note.ledger, serials)], paper
         )
     return _build_credit_note_html(
         credit_note,
@@ -671,14 +720,21 @@ def build_credit_note_html(db: Session, company_id: int, credit_note_id: int, *,
         company,
         credit_note.ledger,
         paper=paper,
+        serials=serials,
     )
 
 
 def render_credit_note_pdf(db: Session, company_id: int, credit_note_id: int, *, paper: Paper = "a4") -> BytesIO:
-    return _to_pdf(build_credit_note_html(db, company_id, credit_note_id, paper=paper), paper)
+    return BytesIO(document_pdf(
+        lambda use_template: build_credit_note_html(db, company_id, credit_note_id, paper=paper, use_template=use_template),
+        paper,
+        render_pdf,
+    ))
 
 
-def build_quotation_html(db: Session, company_id: int, quotation_id: int, *, paper: Paper = "a4") -> str | list[str]:
+def build_quotation_html(
+    db: Session, company_id: int, quotation_id: int, *, paper: Paper = "a4", use_template: bool = True
+) -> str | list[str]:
     quotation = get_quotation(db, company_id, quotation_id)
     if quotation is None:
         raise HTTPException(status_code=404, detail="Quotation not found")
@@ -686,9 +742,23 @@ def build_quotation_html(db: Session, company_id: int, quotation_id: int, *, pap
     product_ids = {item.product_id for item in quotation.items}
     products = db.query(Product).filter(Product.id.in_(product_ids)).all() if product_ids else []
     company = _company(db, company_id)
+    # Not stored: a composition dealer's quotation prints no GST (see quotation_template).
+    quotation.bill_of_supply = is_composition(company)
     # Bank details print on a proforma only, and no UPI or pay QR on either. The
     # template takes neither, so there is nothing here to get wrong.
     accounts = invoice_bank_accounts(db, company_id) if quotation.document_type == DOCUMENT_PROFORMA else []
+    custom = None if not use_template else render_custom(
+        db,
+        company,
+        "proforma" if quotation.document_type == DOCUMENT_PROFORMA else "quotation",
+        paper,
+        quotation,
+        no_tax=bool(quotation.bill_of_supply),
+        products={p.id: p for p in products},
+        bank_account=accounts[0] if accounts else None,
+    )
+    if custom is not None:
+        return custom
     if is_thermal(paper):
         return build_thermal_copies([thermal_quotation_doc(quotation, products, accounts)], paper)
     return _build_quotation_html(
@@ -701,7 +771,11 @@ def build_quotation_html(db: Session, company_id: int, quotation_id: int, *, pap
 
 
 def render_quotation_pdf(db: Session, company_id: int, quotation_id: int, *, paper: Paper = "a4") -> BytesIO:
-    return _to_pdf(build_quotation_html(db, company_id, quotation_id, paper=paper), paper)
+    return BytesIO(document_pdf(
+        lambda use_template: build_quotation_html(db, company_id, quotation_id, paper=paper, use_template=use_template),
+        paper,
+        render_pdf,
+    ))
 
 
 # ---------------------------------------------------------------------------
@@ -750,6 +824,13 @@ class ShareSummary:
     report: dict | None = None
     og_title: str | None = None
     og_description: str | None = None
+    # Sales invoice payment breakdown (#1656): shown on the public share card
+    # only when the invoice has payments (partial or paid in full).
+    payment_state: str | None = None
+    credit_note_label: str | None = None
+    tds_label: str | None = None
+    paid_label: str | None = None
+    balance_label: str | None = None
 
 
 def _upi_fields(payment: UpiPaymentRequest | None, currency: str, *, with_button: bool = False) -> dict:
@@ -826,16 +907,73 @@ def build_share_summary(db: Session, link: ShareLink) -> ShareSummary | None:
         invoice = get_invoice(db, link.company_id, link.resource_id)
         if invoice is None:
             return None
-        label = "Purchase Invoice" if invoice.voucher_type == "purchase" else "Invoice"
+        # The saved flag decides, not the company's current setting, and a
+        # purchase bill keeps its own name either way.
+        if invoice.voucher_type == "purchase":
+            label = "Purchase Invoice"
+        elif getattr(invoice, "bill_of_supply", False):
+            label = "Bill of Supply"
+        else:
+            label = "Invoice"
         number = invoice.invoice_number or f"#{invoice.id}"
         invoice_currency = invoice.company_currency_code or currency
+        pay_summary = (
+            build_invoice_payment_summaries(db, [invoice]).get(invoice.id)
+            if invoice.voucher_type == "sales" and invoice.status == "active"
+            else None
+        )
         # Only a live sales invoice with something still owed gets an offer; every
         # other case falls out of invoice_upi_payment as None.
         upi = _upi_fields(
-            invoice_upi_payment(db, invoice, invoice_bank_accounts(db, link.company_id)),
+            invoice_upi_payment(
+                db,
+                invoice,
+                invoice_bank_accounts(db, link.company_id),
+                payment_summary=pay_summary,
+            ),
             invoice_currency,
             with_button=with_upi_button,
         )
+        payment_state: str | None = None
+        credit_note_label: str | None = None
+        tds_label: str | None = None
+        paid_label: str | None = None
+        balance_label: str | None = None
+        status_notice: str | None = None
+        if pay_summary is not None:
+            if pay_summary.paid_amount > 0:
+                if pay_summary.payment_status in ("partial", "paid"):
+                    if pay_summary.credited_amount > 0:
+                        credit_note_label = f"\u2212{_fmt_currency(float(pay_summary.credited_amount), invoice_currency)}"
+                    if pay_summary.tds_amount > 0:
+                        tds_label = f"\u2212{_fmt_currency(float(pay_summary.tds_amount), invoice_currency)}"
+                if pay_summary.payment_status == "partial":
+                    payment_state = "partial"
+                    paid_label = _fmt_currency(float(pay_summary.paid_amount), invoice_currency)
+                    balance_label = _fmt_currency(float(pay_summary.outstanding_amount), invoice_currency)
+                elif pay_summary.payment_status == "paid":
+                    payment_state = "paid"
+                    paid_label = _fmt_currency(float(pay_summary.paid_amount), invoice_currency)
+                    if pay_summary.credited_amount > 0:
+                        status_notice = "Paid in full. Nothing more to pay."
+                    else:
+                        last_paid_at = (
+                            db.query(func.max(Payment.date))
+                            .join(PaymentInvoiceAllocation, PaymentInvoiceAllocation.payment_id == Payment.id)
+                            .filter(
+                                PaymentInvoiceAllocation.invoice_id == invoice.id,
+                                Payment.status == "active",
+                            )
+                            .scalar()
+                        )
+                        paid_on = _fmt_date(last_paid_at)
+                        status_notice = (
+                            f"Paid in full on {paid_on}. Nothing more to pay."
+                            if paid_on
+                            else "Paid in full. Nothing more to pay."
+                        )
+            elif pay_summary.payment_status == "paid" and pay_summary.credited_amount > 0:
+                status_notice = "Nothing more to pay."
         return ShareSummary(
             title=f"{label} {number}",
             party_name=invoice.ledger_name or (invoice.ledger.name if invoice.ledger else ""),
@@ -848,6 +986,12 @@ def build_share_summary(db: Session, link: ShareLink) -> ShareSummary | None:
             available=invoice.status != "cancelled",
             logo_data=invoice.company_logo_data or logo_data,
             logo_mime_type=invoice.company_logo_mime_type or logo_mime_type,
+            status_notice=status_notice,
+            payment_state=payment_state,
+            credit_note_label=credit_note_label,
+            tds_label=tds_label,
+            paid_label=paid_label,
+            balance_label=balance_label,
             **upi,
         )
 
@@ -865,9 +1009,8 @@ def build_share_summary(db: Session, link: ShareLink) -> ShareSummary | None:
             db, ledger, from_date, to_date, company_id=link.company_id
         )
         closing = statement_data.closing_balance
-        # The same comparison drives the label and the offer, so the two can never
-        # disagree: Dr means the party owes us and can pay; Cr means we owe them.
-        suffix = " Dr" if closing >= 0 else " Cr"
+        # Dr means the party owes us and can pay; Cr means we owe them. A
+        # settled balance reads with no side, like the statement itself.
         upi = _upi_fields(
             resolve_upi_payment(
                 accounts=invoice_bank_accounts(db, link.company_id),
@@ -884,7 +1027,7 @@ def build_share_summary(db: Session, link: ShareLink) -> ShareSummary | None:
             title="Account Statement",
             party_name=ledger.name or "",
             company_name=company_name,
-            amount_label=_fmt_currency(abs(closing), currency) + suffix,
+            amount_label=format_balance_dr_cr(closing, currency),
             date_label=f"{_fmt_date(from_date)} – {_fmt_date(to_date)}",
             pdf_filename=f"statement_{_safe_ledger_slug(ledger.name)}_{from_date}_{to_date}.pdf",
             available=True,

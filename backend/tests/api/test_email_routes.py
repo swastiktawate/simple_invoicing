@@ -56,7 +56,7 @@ def recipients(db_session, monkeypatch, request):
     db_session.commit()
 
     # Rendering is unrelated to delivery; keep the real route, mail service and log.
-    monkeypatch.setattr(email_routes, "_build_invoice_pdf", lambda *args, **kwargs: io.BytesIO(b"pdf"))
+    monkeypatch.setattr(email_routes, "render_invoice_pdf", lambda *args, **kwargs: io.BytesIO(b"pdf"))
     pdf = MagicMock()
     pdf.write_pdf.return_value = b"pdf"
     monkeypatch.setattr(pdf_paper.weasyprint, "HTML", MagicMock(return_value=pdf))
@@ -154,12 +154,12 @@ def test_email_amounts_use_the_company_currency(
 
 @pytest.mark.parametrize(
     ("received", "label", "balance"),
-    [(1_250_000, "In credit", "₹11,50,000.00"),
-     (0, "Balance due", "₹1,00,000.00"),
-     (100_000, "Balance due", "₹0.00")],
+    [(1_250_000, "Closing balance", "₹11,50,000.00 Cr"),
+     (0, "Closing balance", "₹1,00,000.00 Dr"),
+     (100_000, "Closing balance", "₹0.00")],
 )
 @pytest.mark.parametrize("recipients", [1], indirect=True)
-def test_statement_email_labels_credit_and_formats_its_absolute_balance(
+def test_statement_email_shows_the_closing_balance_with_its_side(
     client, db_session, monkeypatch, recipients, received, label, balance,
 ):
     ledger_id, invoice_id, _ = recipients[0]
@@ -181,10 +181,11 @@ def test_statement_email_labels_credit_and_formats_its_absolute_balance(
     html_body = send.call_args.kwargs["html_body"]
     assert label in html_body
     assert balance in html_body
+    assert "Dr = amount due to " in html_body
+    assert ". Cr = amount due to " in html_body
     assert "₹1,00,000.00" in html_body
     assert "₹-" not in html_body and "-₹" not in html_body
     if received > 100_000:
-        assert "Balance due" not in html_body
         assert "₹12,50,000.00" in html_body
 
 
@@ -228,3 +229,56 @@ def test_bulk_reminders_continue_after_a_failed_delivery(client, db_session, mon
     logs = db_session.query(EmailLog).order_by(EmailLog.id).all()
     assert [log.status for log in logs] == ["sent", "failed", "sent"]
     assert logs[1].error_message == str(error)
+
+
+@pytest.mark.parametrize(
+    ("bill_of_supply", "document_name", "noun", "date_label"),
+    [
+        (True, "Bill of Supply", "bill", "Bill date"),
+        (False, "Invoice", "invoice", "Invoice date"),
+    ],
+)
+@pytest.mark.parametrize("recipients", [1], indirect=True)
+def test_invoice_email_names_the_document_it_carries(
+    client, db_session, monkeypatch, recipients, bill_of_supply, document_name, noun, date_label,
+):
+    # The saved flag on the bill decides the wording (#1872), and the share
+    # button is on so the line under it is the one under test.
+    invoice = db_session.get(Invoice, recipients[0][1])
+    invoice.bill_of_supply = bill_of_supply
+    db_session.get(CompanyProfile, 1).show_pay_qr_on_invoice = True
+    db_session.commit()
+    send = AsyncMock()
+    monkeypatch.setattr(email_routes, "send_email", send)
+
+    response = _send(client, "invoice", recipients[0])
+
+    assert response.status_code == 200, response.text
+    assert send.call_args.kwargs["subject"] == f"{document_name} INV-0"
+    # The attachment name does not change with the document name.
+    assert send.call_args.kwargs["attachments"] == [(b"pdf", "invoice_INV-0.pdf")]
+    html_body = send.call_args.kwargs["html_body"]
+    assert f"<title>{document_name} INV-0</title>" in html_body
+    assert f"Please find attached {document_name.lower()} INV-0 for your reference." in html_body
+    assert f"{document_name} from Email Test Co" in html_body
+    assert f">{document_name} INV-0<" in html_body
+    assert date_label in html_body
+    assert "View &amp; pay online" in html_body or "View & pay online" in html_body
+    assert f"The {noun} PDF is attached to this email." in html_body
+    assert f"questions about this {noun}," in html_body
+    other_name = "Invoice" if bill_of_supply else "Bill of Supply"
+    assert f"{other_name} INV-0" not in html_body
+    assert f"Please find attached {other_name.lower()} INV-0" not in html_body
+
+
+@pytest.mark.parametrize("recipients", [1], indirect=True)
+def test_an_invoice_from_before_company_scoping_can_still_be_emailed(client, db_session, monkeypatch, recipients):
+    db_session.get(Invoice, recipients[0][1]).company_id = None
+    db_session.commit()
+    send = AsyncMock()
+    monkeypatch.setattr(email_routes, "send_email", send)
+
+    response = _send(client, "invoice", recipients[0])
+
+    assert response.status_code == 200, response.text
+    assert send.call_args.kwargs["attachments"] == [(b"pdf", "invoice_INV-0.pdf")]

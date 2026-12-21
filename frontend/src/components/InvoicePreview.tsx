@@ -3,12 +3,14 @@ import { useQuery } from '@tanstack/react-query';
 import { Check, Copy, Download, FileJson, IndianRupee, Mail, Printer, Share2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { useEscapeClose } from '../hooks/useEscapeClose';
+import { useOverlayClose } from '../hooks/useOverlayClose';
 import api from '../api/client';
 import type { CompanyAccount, EwayBillSettings, Invoice } from '../types/api';
 import { formatInvoiceDateLabel } from '../utils/invoiceDueDate.ts';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { printPdf } from '../utils/printPdf';
 import formatCurrency from '../utils/formatting';
+import InvoiceCreditChip from './InvoiceCreditChip';
 import SendEmailModal from './SendEmailModal';
 import EwayBillModal from './EwayBillModal';
 import ShareModal from './ShareModal';
@@ -229,7 +231,7 @@ export default function InvoicePreview({ invoice, onClose, onError, onSuccess, o
   // The backend reads voucher_type off the invoice, so one share button covers
   // both books — only the wording the customer reads has to change.
   const showRecordPayment = Boolean(onPaymentRecorded) && canRecordPayment(invoice);
-  const documentNoun = invoice.voucher_type === 'purchase' ? 'Purchase invoice' : 'Invoice';
+  const documentNoun = invoice.voucher_type === 'purchase' ? 'Purchase invoice' : invoice.bill_of_supply ? 'Bill of Supply' : 'Invoice';
   const canSend = invoice.status !== 'cancelled';
   const downloadAction = {
     label: 'Download',
@@ -241,8 +243,10 @@ export default function InvoicePreview({ invoice, onClose, onError, onSuccess, o
     busyTitle: PDF_BUSY_TITLE,
   };
 
+  const overlayClose = useOverlayClose(onClose, menuOpen);
+
   return (
-    <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="invoice-preview-title">
+    <div className="modal-overlay" {...overlayClose} role="dialog" aria-modal="true" aria-labelledby="invoice-preview-title">
       <div className="modal-panel modal-panel--invoice-preview">
         <PreviewToolbar
           eyebrow="Invoice preview"
@@ -300,6 +304,9 @@ export default function InvoicePreview({ invoice, onClose, onError, onSuccess, o
               ) : null}
             </>
           }
+          metaExtra={invoice.credit_notes?.length ? (
+            <InvoiceCreditChip invoice={invoice} currencyCode={invoice.company_currency_code || 'INR'} className="invoice-credit-chip--view" />
+          ) : undefined}
           primary={canSend ? {
             label: 'Share',
             icon: <Share2 size={16} aria-hidden="true" />,
@@ -403,7 +410,7 @@ export default function InvoicePreview({ invoice, onClose, onError, onSuccess, o
           type="invoice"
           entityId={invoice.id}
           defaultTo={invoice.ledger?.email || ''}
-          defaultSubject={`Invoice ${invoice.invoice_number || `#${invoice.id}`} from ${invoice.company_name || 'Company'}`}
+          defaultSubject={`${invoice.bill_of_supply ? 'Bill of Supply' : 'Invoice'} ${invoice.invoice_number || `#${invoice.id}`} from ${invoice.company_name || 'Company'}`}
           onClose={() => setShowEmailModal(false)}
           onSuccess={() => {
             setShowEmailModal(false);
